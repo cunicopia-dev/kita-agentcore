@@ -1,0 +1,225 @@
+# OAuth 2.1 authorization server (Lambda + API Gateway + DynamoDB) that fronts
+# Firebase, so MCP clients get a real authorization_endpoint / token_endpoint
+# while Firebase stays the identity provider. Extracted from production.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  OAuth 2.1 authorization server backed by Firebase, so MCP clients can log a
+  user in with any Firebase method (Google, Apple, email+password) and refresh
+  silently. Issues Firebase ID tokens as access tokens, so the AgentCore Gateway
+  authorizer and the backend's existing Firebase authorizer both keep working
+  without modification.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: myservice
+    AllowedPattern: "^[a-z][a-z0-9-]{0,24}$"
+    Description: >
+      Short name for this authorization server (e.g. myservice).
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  DomainName:
+    Type: String
+    Description: Host for this authorization server, e.g. auth.APP.EXAMPLE.COM
+  HostedZoneId:
+    Type: String
+  AuthorizeUrl:
+    Type: String
+    Description: >
+      The browser-facing login page in the Nuxt SPA, e.g.
+      https://APP.EXAMPLE.COM/oauth/authorize. It lives in the app rather
+      than here because the app already implements Firebase sign-in for every
+      provider; this service only handles the machine-to-machine endpoints.
+  FirebaseProjectId:
+    Type: String
+    Default: YOUR_FIREBASE_PROJECT
+  FirebaseWebApiKey:
+    Type: String
+    Description: >
+      Firebase Web API key. Public by design -- it identifies the project and
+      confers no privilege on its own -- so it is a plain parameter rather than
+      a secret.
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR]
+
+Resources:
+
+  ClientsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "APP-oauth-clients-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: client_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: client_id, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      Tags:
+        - { Key: project, Value: !Ref ProjectName }
+        - { Key: env, Value: !Ref Environment }
+
+  CodesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "APP-oauth-codes-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: code, AttributeType: S }
+      KeySchema:
+        - { AttributeName: code, KeyType: HASH }
+      # Authorization codes are single-use and short-lived. TTL is the backstop;
+      # the handler deletes on read and re-checks the expiry, because DynamoDB
+      # TTL deletion is eventual and can lag by minutes.
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - { Key: project, Value: !Ref ProjectName }
+        - { Key: env, Value: !Ref Environment }
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "APP-oauth-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: tables
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !GetAtt ClientsTable.Arn
+                  - !GetAtt CodesTable.Arn
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "APP-oauth-${Environment}"
+      Role: !GetAtt FunctionRole.Arn
+      Runtime: python3.13
+      Handler: handler.handler
+      Timeout: 15
+      MemorySize: 256
+      Code: ../oauth
+      Environment:
+        Variables:
+          ISSUER: !Sub "https://${DomainName}"
+          AUTHORIZE_URL: !Ref AuthorizeUrl
+          FIREBASE_API_KEY: !Ref FirebaseWebApiKey
+          FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
+          CLIENTS_TABLE: !Ref ClientsTable
+          CODES_TABLE: !Ref CodesTable
+          LOG_LEVEL: !Ref LogLevel
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/APP-oauth-${Environment}"
+      RetentionInDays: 30
+
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "APP-oauth-${Environment}"
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Function.Arn
+      PayloadFormatVersion: "2.0"
+
+  # One catch-all route: the handler does its own dispatch, which keeps the
+  # route table from drifting out of sync with ROUTES in handler.py.
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: "ANY /{proxy+}"
+      Target: !Sub "integrations/${Integration}"
+
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*"
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  ApiDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Properties:
+      DomainName: !Ref DomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref Certificate
+          EndpointType: REGIONAL
+          SecurityPolicy: TLS_1_2
+
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Properties:
+      ApiId: !Ref Api
+      DomainName: !Ref ApiDomain
+      Stage: !Ref Stage
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt ApiDomain.RegionalDomainName
+        HostedZoneId: !GetAtt ApiDomain.RegionalHostedZoneId
+
+Outputs:
+  Issuer:
+    Description: Pass this as AuthorizationServerUrl to 20-mcp-server.yaml
+    Value: !Sub "https://${DomainName}"
+  MetadataUrl:
+    Value: !Sub "https://${DomainName}/.well-known/oauth-authorization-server"
+  ApiEndpoint:
+    Description: Direct endpoint, useful before DNS propagates
+    Value: !GetAtt Api.ApiEndpoint

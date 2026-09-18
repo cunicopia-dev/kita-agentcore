@@ -1,0 +1,487 @@
+# Bedrock AgentCore MCP hosting: execution roles, Runtime (arm64 container),
+# Gateway fronting it, vanity domain via CloudFront + Route53.
+# PARAMETERISED so a second MCP server is a second stack deploy — just change
+# ProjectName / DomainName / ContainerUri. Extracted from production.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  APP MCP server on Bedrock AgentCore: execution roles, Runtime
+  (arm64 container), Gateway fronting it, and a vanity domain via CloudFront +
+  Route53. Parameterised so a second MCP server is a second stack deploy.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: myservice
+    AllowedPattern: "^[a-z][a-z0-9]{0,20}$"
+    Description: >
+      Short lowercase name for this MCP server (e.g. myservice). It is embedded
+      in the AgentCore Runtime name, which only permits letters, digits and
+      underscores -- hence no hyphens here.
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  ContainerUri:
+    Type: String
+    Description: Full ECR image URI including tag. Must be linux/arm64.
+  ApiBaseUrl:
+    Type: String
+    Default: https://api.APP.EXAMPLE.COM
+  FirebaseProjectId:
+    Type: String
+    Default: YOUR_FIREBASE_PROJECT
+    Description: >
+      Firebase project whose ID tokens are accepted. The issuer becomes
+      https://securetoken.google.com/<id> and the audience is the id itself.
+  DomainName:
+    Type: String
+    Description: Vanity hostname, e.g. mcp.APP.EXAMPLE.COM
+  HostedZoneId:
+    Type: String
+    Description: Route53 hosted zone containing DomainName
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR]
+  AuthorizeUrl:
+    Type: String
+    Default: ""
+    Description: >
+      Browser-facing login page, e.g. https://APP.EXAMPLE.COM/oauth/authorize.
+      Advertised as authorization_endpoint to MCP clients.
+  AuthorizationServerUrl:
+    Type: String
+    Default: ""
+    Description: >
+      Base URL of the OAuth authorization server that fronts Firebase, e.g.
+      https://auth.APP.EXAMPLE.COM. When set, a Lambda@Edge function
+      rewrites /.well-known/oauth-protected-resource so MCP clients discover
+      this AS and the custom domain instead of the raw gateway hostname and
+      Firebase's securetoken issuer (which has no authorization_endpoint and
+      cannot start a login). Leave empty to serve AgentCore's default document.
+
+  OpenAiChallengeToken:
+    Type: String
+    Default: ""
+    Description: >
+      Domain-verification token for the OpenAI plugin directory, served verbatim
+      at /.well-known/openai-apps-challenge. OpenAI issues this in the plugin
+      submission portal and requires the endpoint to return the bare token and
+      nothing else -- not JSON, not a list. One token per hostname: a second
+      plugin on this domain must not overwrite it, so give that plugin its own
+      hostname or verify against the parent origin instead. Leave empty to serve
+      a 404, which is the correct answer before a token has been issued.
+
+  ManageDnsRecord:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Whether this stack owns the Route53 A record for DomainName. Set false
+      when migrating a hostname that another stack still owns: CloudFormation
+      will not adopt an existing record (creation fails with "already exists"),
+      so deploy with false, let CloudFront finish building, release the record
+      from the old stack, then set true. That keeps the cutover to seconds
+      instead of the ~15 minutes a distribution takes to create.
+
+Conditions:
+  HasAuthorizationServer: !Not [!Equals [!Ref AuthorizationServerUrl, ""]]
+  CreateDnsRecord: !Equals [!Ref ManageDnsRecord, "true"]
+
+Resources:
+
+  # --------------------------------------------------------------------------
+  # IAM
+  # --------------------------------------------------------------------------
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "APP-${ProjectName}-runtime-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            # Confused-deputy guard: only AgentCore resources in THIS account
+            # may assume the role.
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/APP-*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/*"
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*"
+
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "APP-${ProjectName}-gateway-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: gateway
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                  - bedrock-agentcore:InvokeAgentRuntimeForUser
+                Resource: !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*"
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/*"
+
+  # --------------------------------------------------------------------------
+  # AgentCore
+  #
+  # Ordering matters and is not arbitrary: Gateway is created first so the
+  # Runtime can name it in AllowedWorkloadConfiguration, and the Target is
+  # created last because it references both. Doing it the other way round
+  # produces a circular dependency.
+  # --------------------------------------------------------------------------
+  Gateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Properties:
+      Name: !Sub "${ProjectName}-mcp-${Environment}"
+      Description: !Sub "Front door for the ${ProjectName} MCP runtime"
+      RoleArn: !GetAtt GatewayRole.Arn
+      # ProtocolType is deliberately omitted. AgentCore Runtime targets can only
+      # be attached to gateways with no protocol type set.
+      AuthorizerType: CUSTOM_JWT
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub "https://securetoken.google.com/${FirebaseProjectId}/.well-known/openid-configuration"
+          # Firebase ID tokens carry aud=<project-id> and no client_id claim,
+          # so match on audience rather than AllowedClients.
+          AllowedAudience: [!Ref FirebaseProjectId]
+      Tags:
+        project: !Ref ProjectName
+        env: !Ref Environment
+        component: mcp
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      # Underscores only: the name pattern forbids hyphens.
+      AgentRuntimeName: !Sub "${ProjectName}_mcp_${Environment}"
+      Description: !Sub "${ProjectName} MCP server (stateless, FastMCP 3)"
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref ContainerUri
+      RoleArn: !GetAtt RuntimeRole.Arn
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      # CFN flattens this: the API takes {serverProtocol: MCP}, the resource
+      # schema takes a bare enum string.
+      ProtocolConfiguration: MCP
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub "https://securetoken.google.com/${FirebaseProjectId}/.well-known/openid-configuration"
+          AllowedAudience: [!Ref FirebaseProjectId]
+          # NOTE: AllowedWorkloadConfiguration (restricting invocation to the
+          # gateway) is deliberately NOT set. It requires the caller to present
+          # a gateway-issued transaction token, which is incompatible with the
+          # JWT_PASSTHROUGH credential provider below -- passthrough forwards
+          # the end user's token unchanged and adds no gateway token, so the
+          # runtime rejects every request with -32001.
+          #
+          # Trade-off taken: preserve end-user identity end-to-end rather than
+          # cryptographically prevent gateway bypass. The runtime still requires
+          # a valid Firebase JWT, so it is authenticated, just directly
+          # reachable by anyone who knows the ARN. To harden instead, switch the
+          # runtime to SigV4 inbound and the target to GATEWAY_IAM_ROLE -- at
+          # the cost of the user's token no longer reaching the container.
+      LifecycleConfiguration:
+        # Set explicitly rather than left to the 900s/8h defaults.
+        #
+        # Pricing documents CPU as free during I/O wait, but memory as "peak
+        # memory consumed up to that second" -- so an idle-but-alive session
+        # plausibly still accrues GB-seconds. AWS does not say either way.
+        # Bounding the idle window bounds that exposure without depending on
+        # which reading is correct.
+        #
+        # 180 rather than the 60s floor: the container costs ~780ms to boot
+        # (measured; ~690ms of that is importing FastMCP and registering the
+        # tools), against ~2ms warm. stateless_http=True makes a cold start
+        # correct, not cheap -- nothing is lost, the user just waits. A 60s
+        # window would cold-start most follow-up queries in a conversation to
+        # save cents a month, so keep a window wide enough to cover normal
+        # read-then-ask pacing. Revisit if sessions/month reach six figures,
+        # where the idle-vs-cold-start trade starts costing real money.
+        IdleRuntimeSessionTimeout: 180
+        # Backstop only; the idle timeout above should always fire first.
+        MaxLifetime: 3600
+      RequestHeaderConfiguration:
+        # Forward the caller's credentials to the container. Authorization is
+        # only permitted in this allowlist because a JWT authorizer is set.
+        RequestHeaderAllowlist:
+          - X-API-Key
+          - Authorization
+      EnvironmentVariables:
+        APP_API_BASE_URL: !Ref ApiBaseUrl
+        APP_LOG_LEVEL: !Ref LogLevel
+      Tags:
+        project: !Ref ProjectName
+        env: !Ref Environment
+        component: mcp
+
+  GatewayTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    Properties:
+      GatewayIdentifier: !GetAtt Gateway.GatewayIdentifier
+      # This name becomes the URL path segment. "mcp" is reserved by AgentCore.
+      Name: !Ref ProjectName
+      Description: !Sub "${ProjectName} MCP server on AgentCore Runtime"
+      TargetConfiguration:
+        Http:
+          AgentcoreRuntime:
+            Arn: !GetAtt Runtime.AgentRuntimeArn
+            Qualifier: DEFAULT
+      CredentialProviderConfigurations:
+        # Forward the caller's Firebase token to the runtime unchanged. SigV4
+        # would not work here: the runtime authenticates with a JWT, and a
+        # signature covers the host and path the gateway rewrites.
+        - CredentialProviderType: JWT_PASSTHROUGH
+
+  # --------------------------------------------------------------------------
+  # Vanity domain
+  # --------------------------------------------------------------------------
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+      Tags:
+        - { Key: project, Value: !Ref ProjectName }
+
+  RewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "APP-${ProjectName}-${Environment}-rewrite"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Map /mcp onto the gateway's target invocation path
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        // Runs at viewer-request, before any origin call.
+        //
+        // Three jobs:
+        //   1. Serve the OAuth discovery documents outright. AgentCore serves
+        //      its own protected-resource doc naming the raw gateway host and
+        //      Firebase's securetoken issuer (which has no authorization
+        //      endpoint and cannot start a login), and answers the
+        //      authorization-server paths with a chunked 401 that MCP clients
+        //      parse as metadata missing every field. Answering here replaces
+        //      both, and never touching the origin avoids the read-only header
+        //      rules that make an origin-response rewrite fail.
+        //   2. Answer OpenAI's domain-verification challenge. Everything else
+        //      on this host is behind the gateway's JWT authorizer, and an
+        //      unauthenticated reviewer fetching a 401 reads as "you do not
+        //      control this domain".
+        //   3. Map the friendly /mcp path onto the gateway's invocation path.
+        function json(obj) {
+          return {
+            statusCode: 200,
+            statusDescription: 'OK',
+            headers: {
+              'content-type': { value: 'application/json' },
+              'cache-control': { value: 'no-store' },
+              'access-control-allow-origin': { value: '*' }
+            },
+            body: JSON.stringify(obj)
+          };
+        }
+
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+
+          if (uri.startsWith('/.well-known/oauth-protected-resource')) {
+            return json({
+              resource: 'https://${DomainName}/mcp',
+              authorization_servers: ['${AuthorizationServerUrl}'],
+              bearer_methods_supported: ['header'],
+              scopes_supported: []
+            });
+          }
+
+          if (uri.startsWith('/.well-known/oauth-authorization-server') ||
+              uri.startsWith('/.well-known/openid-configuration')) {
+            return json({
+              issuer: '${AuthorizationServerUrl}',
+              authorization_endpoint: '${AuthorizeUrl}',
+              token_endpoint: '${AuthorizationServerUrl}/token',
+              registration_endpoint: '${AuthorizationServerUrl}/register',
+              response_types_supported: ['code'],
+              grant_types_supported: ['authorization_code', 'refresh_token'],
+              code_challenge_methods_supported: ['S256'],
+              token_endpoint_auth_methods_supported: ['none'],
+              scopes_supported: ['openid', 'email', 'profile']
+            });
+          }
+
+          if (uri === '/.well-known/openai-apps-challenge') {
+            var token = '${OpenAiChallengeToken}';
+            if (!token) {
+              return { statusCode: 404, statusDescription: 'Not Found' };
+            }
+            return {
+              statusCode: 200,
+              statusDescription: 'OK',
+              headers: {
+                'content-type': { value: 'text/plain' },
+                'cache-control': { value: 'no-store' }
+              },
+              body: token
+            };
+          }
+
+          if (uri === '/mcp' || uri === '/mcp/') {
+            request.uri = '/${ProjectName}/invocations';
+          }
+          return request;
+        }
+
+  AuthHeaderFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "APP-${ProjectName}-${Environment}-authhdr"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Repoint WWW-Authenticate at this distribution
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        // AgentCore emits WWW-Authenticate on 401 naming its own gateway
+        // hostname as resource_metadata. A client that follows that pointer
+        // gets AgentCore's discovery document, which names Firebase's
+        // securetoken issuer -- an issuer with no authorization_endpoint, so
+        // the login can never start. Repoint it here, where the corrected
+        // documents are served by the viewer-request function.
+        function handler(event) {
+          var headers = event.response.headers;
+          if (headers['www-authenticate']) {
+            headers['www-authenticate'] = {
+              value: 'Bearer resource_metadata="https://${DomainName}/.well-known/oauth-protected-resource"'
+            };
+          }
+          return event.response;
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName} MCP gateway"
+        Aliases: [!Ref DomainName]
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          # GatewayUrl is "https://host"; strip the scheme to get the host.
+          - Id: gateway
+            DomainName: !Select [2, !Split ["/", !GetAtt Gateway.GatewayUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: gateway
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # Caching must be off: MCP responses are per-request and may stream
+          # as text/event-stream.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # Forward every viewer header except Host, so Authorization and
+          # Mcp-Session-Id reach the gateway while Host stays the origin's.
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt RewriteFunction.FunctionMetadata.FunctionARN
+            - EventType: viewer-response
+              FunctionARN: !GetAtt AuthHeaderFunction.FunctionMetadata.FunctionARN
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: CreateDnsRecord
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        # Fixed, global CloudFront hosted-zone id.
+        HostedZoneId: Z2FDTNDATAQYW2
+
+Outputs:
+  McpEndpoint:
+    Description: Point MCP clients here
+    Value: !Sub "https://${DomainName}/mcp"
+  GatewayUrl:
+    Description: Gateway endpoint behind CloudFront
+    Value: !GetAtt Gateway.GatewayUrl
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  DistributionDomain:
+    Value: !GetAtt Distribution.DomainName

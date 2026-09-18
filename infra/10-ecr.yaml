@@ -1,0 +1,47 @@
+# Generic ECR repository. Deploy this FIRST, push an arm64 image, then deploy
+# the workload stack — AgentCore (and ECS) validate the image at create time,
+# so a single stack fails on first deploy with an empty repository.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  ECR repository for a the application MCP server image. Deploy this stack
+  first, push an arm64 image, then deploy 20-mcp-server.yaml. The split exists
+  because AgentCore Runtime validates the image at create time -- a single
+  stack would fail on first deploy with an empty repository.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: myapp
+    Description: Short name for this MCP server. Must be unique per server.
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "APP-${ProjectName}-${Environment}"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{
+            "rulePriority":1,
+            "description":"Keep the 10 most recent images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+            "action":{"type":"expire"}
+          }]}
+      Tags:
+        - { Key: project, Value: !Ref ProjectName }
+        - { Key: env, Value: !Ref Environment }
+        - { Key: component, Value: mcp }
+
+Outputs:
+  RepositoryUri:
+    Description: Push arm64 images here
+    Value: !GetAtt Repository.RepositoryUri
+    Export:
+      Name: !Sub "${AWS::StackName}-RepositoryUri"

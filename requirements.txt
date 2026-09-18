@@ -1,0 +1,5 @@
+# Pinned exactly. The legacy server used `fastmcp>=0.5.0`, so every image build
+# resolved to whatever was newest that day -- across a 2.x -> 3.x major boundary
+# that changed the FastMCP constructor signature.
+fastmcp==3.4.5
+httpx==0.28.1
