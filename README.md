@@ -4,7 +4,7 @@ A complete, reusable pattern for hosting **FastMCP servers on Amazon Bedrock
 AgentCore** — extracted from a production multi-tool deployment. Parameterised
 so **a second MCP server is a second stack deploy**.
 
-Part of [KITA](../) — Keith's Information Technology Architecture, a
+Part of [KITA](https://github.com/cunicopia-dev/kita) — Keith's Information Technology Architecture, a
 micro-SaaS framework. This repo is the *multi-server* agent-serving layer:
 one parameterised CloudFormation stack per MCP server, plus a runnable
 FastMCP scaffold and a Firebase-backed OAuth authorization server.
