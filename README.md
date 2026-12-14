@@ -161,3 +161,10 @@ a finished server. Rename it when you add your tools.
 - The single-server stdio scaffold — that lives in `kita-mcp-server`.
 - Anything Profitelligence: brand, data, endpoints, and example payloads were
   scrubbed. What remains is framework.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+If you build on kita-agentcore, keep the NOTICE with your copy.
+
+kita-agentcore is part of [kita](https://github.com/cunicopia-dev/kita), a kit of small parts for building micro-SaaS.
